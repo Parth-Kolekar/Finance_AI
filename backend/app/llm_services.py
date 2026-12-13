@@ -2,6 +2,7 @@
 
 import os
 import re
+import requests
 import google.generativeai as genai
 from dotenv import load_dotenv
 from .clients import financial_data
@@ -38,19 +39,68 @@ base_dir = os.path.dirname(os.path.abspath(__file__))
 positive_words = load_word_list(os.path.join(base_dir, 'positive-words.txt'))
 negative_words = load_word_list(os.path.join(base_dir, 'negative-words.txt'))
 
-# --- Gemini Model Configuration ---
-model = None
+# --- LLM Configuration: Sarvam (primary) + Gemini (fallback) ---
+SARVAM_API_KEY = os.getenv("SARVAM_API_KEY")
+SARVAM_MODEL = os.getenv("SARVAM_MODEL")
+SARVAM_URL =os.getenv("LLM_BASE_URL")
+
+model = None  # Gemini model (fallback)
 GEMINI_API_KEY = os.getenv("GOOGLE_API_KEY")
 if GEMINI_API_KEY:
     try:
         genai.configure(api_key=GEMINI_API_KEY)
-        # model = genai.GenerativeModel('gemini-2.0-flash')
         model = genai.GenerativeModel('gemini-2.5-flash')
-        print("✅ Gemini model configured successfully (gemini-2.5-flash).")
+        print("✅ Gemini configured (fallback).")
     except Exception as e:
         print(f"⚠️ Warning: could not configure Gemini model: {e}")
 else:
-    print("⚠️ Warning: GOOGLE_API_KEY not found. Using fallback methods.")
+    print("⚠️ Warning: GOOGLE_API_KEY not found. No Gemini fallback.")
+
+if SARVAM_API_KEY:
+    print(f"✅ Sarvam configured as primary LLM ({SARVAM_MODEL}).")
+else:
+    print("⚠️ SARVAM_API_KEY not found. Gemini will be used only.")
+
+# True if at least one LLM is available
+llm_available = bool(SARVAM_API_KEY or model)
+
+
+def _call_sarvam(prompt: str) -> str:
+    resp = requests.post(
+        SARVAM_URL,
+        headers={
+            "Authorization": f"Bearer {SARVAM_API_KEY}",
+            "api-subscription-key": SARVAM_API_KEY,
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": SARVAM_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.3,
+        },
+        timeout=30,
+    )
+    resp.raise_for_status()
+    text = resp.json()["choices"][0]["message"]["content"] or ""
+    # sarvam-m may include reasoning inside <think>...</think>; remove it
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    if not text:
+        raise ValueError("Empty response from Sarvam")
+    return text
+
+
+def generate_text(prompt: str) -> str:
+    """Try Sarvam first; if it fails or is not configured, fall back to Gemini."""
+    if SARVAM_API_KEY:
+        try:
+            return _call_sarvam(prompt)
+        except Exception as e:
+            print(f"⚠️ Sarvam failed, falling back to Gemini: {e}")
+    if model:
+        return model.generate_content(prompt).text.strip()
+    raise RuntimeError("No LLM available")
+
+
 
 def _extract_tickers(query: str) -> list:
     """Extracts potential stock tickers from a query using regex."""
@@ -78,7 +128,7 @@ def get_ai_insight_for_ticker(ticker: str, news_items: list[dict]):
     if not headlines:
         return f"No recent news headlines found for {ticker}."
 
-    if model:
+    if llm_available:
         try:
             prompt = f"""
             Act as a professional financial analyst. Based on these recent headlines for {ticker}, write a single, concise sentence (max 20 words) suitable for an 'AI Insight' label in a watchlist. Return only the sentence.
@@ -88,8 +138,7 @@ def get_ai_insight_for_ticker(ticker: str, news_items: list[dict]):
 
             AI Insight:
             """
-            response = model.generate_content(prompt)
-            return response.text.strip()
+            return generate_text(prompt)
         except Exception as e:
             print(f"Error generating AI insight: {e}")
 
@@ -100,7 +149,7 @@ import json
 
 def add_batch_ai_insights(quotes: list[dict]):
     """Processes AI insights for all quotes in a single LLM call to save API quota."""
-    if not model or not quotes:
+    if not llm_available or not quotes:
         for q in quotes:
             news = q.get('news', [])
             if news:
@@ -127,8 +176,8 @@ def add_batch_ai_insights(quotes: list[dict]):
         {{"AAPL": "Strong earnings expected to drive growth.", "MSFT": "AI integration boosts cloud revenue prospects."}}
         Do not output markdown code blocks.
         """
-        response = model.generate_content(prompt)
-        text = response.text.replace('```json', '').replace('```', '').strip()
+        text = generate_text(prompt)
+        text = text.replace('```json', '').replace('```', '').strip()
         insights = json.loads(text)
         
         for q in quotes:
@@ -152,7 +201,7 @@ def answer_question(query: str):
     Answers a financial question. If stock tickers are mentioned, it fetches
     real-time data to provide a context-aware, data-driven response (RAG).
     """
-    if not model:
+    if not llm_available:
         return "The AI Assistant is currently unavailable. Please try again later."
 
     tickers = _extract_tickers(query)
@@ -194,8 +243,7 @@ def answer_question(query: str):
         """
 
     try:
-        response = model.generate_content(prompt)
-        return response.text.strip()
+        return generate_text(prompt)
     except Exception as e:
         print(f"Error answering question with Gemini: {e}")
         return "Sorry, I encountered an error while processing your request."
