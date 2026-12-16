@@ -1,6 +1,7 @@
 # app/clients/financial_data.py
 
 import yfinance as yf
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -11,6 +12,7 @@ from cachetools import cached, TTLCache
 market_cache = TTLCache(maxsize=100, ttl=300)
 news_cache = TTLCache(maxsize=100, ttl=300)
 crypto_cache = TTLCache(maxsize=100, ttl=300)
+ticker_news_cache = TTLCache(maxsize=500, ttl=300)  # per-ticker news (watchlist + AI chat)
 
 @cached(cache=crypto_cache)
 def get_crypto_data(symbols: list):
@@ -46,7 +48,8 @@ def get_stock_candles(ticker: str, interval: str, outputsize: int):
     """Fetches historical stock data (Cached for 5 mins)."""
     yf_interval = '1d' if interval == '1day' else interval 
     try:
-        hist = yf.Ticker(ticker).history(period=f"{outputsize}d", interval=yf_interval)
+        # Drop rows with empty Close (NaN can't be sent as JSON and caused a 500 error)
+        hist = yf.Ticker(ticker).history(period=f"{outputsize}d", interval=yf_interval).dropna(subset=['Close'])
         if hist.empty: return None
         return {
             "dates": hist.index.strftime('%Y-%m-%d').tolist(),
@@ -77,7 +80,8 @@ def get_index_quotes():
     data = []
     for name, ticker in indices.items():
         try:
-            hist = yf.Ticker(ticker).history(period="5d")
+            # Drop rows with empty Close (NaN can't be sent as JSON and caused a 500 error)
+            hist = yf.Ticker(ticker).history(period="5d").dropna(subset=['Close'])
             if hist.empty: continue
             current = float(hist['Close'].iloc[-1])
             prev = float(hist['Close'].iloc[-2]) if len(hist) > 1 else current
@@ -91,25 +95,33 @@ def get_index_quotes():
 
 def get_batch_quotes(tickers: list[str]):
     """Fetches real-time quotes (Not cached so watchlists are accurate)."""
-    quotes = []
-    for ticker in tickers:
+    def fetch_one(ticker):
         try:
             t = yf.Ticker(ticker)
-            hist = t.history(period="5d")
-            if hist.empty: continue
+            # Drop rows with empty Close (Yahoo returns NaN for today's row before market open;
+            # NaN can't be sent as JSON and caused a 500 error)
+            hist = t.history(period="5d").dropna(subset=['Close'])
+            if hist.empty: return None
             current = float(hist['Close'].iloc[-1])
             prev = float(hist['Close'].iloc[-2]) if len(hist) > 1 else current
             company_name = t.info.get('shortName', ticker) if hasattr(t, 'info') else ticker
-            quotes.append({
+            return {
                 "ticker": ticker, "name": company_name, "price": current,
                 "change": current - prev, "change_percent": ((current - prev)/prev)*100 if prev else 0
-            })
+            }
         except Exception as e:
-            pass
-    return quotes
+            return None
 
+    if not tickers:
+        return []
+    # Fetch all tickers in parallel (order is preserved by map)
+    with ThreadPoolExecutor(max_workers=min(10, len(tickers))) as pool:
+        results = list(pool.map(fetch_one, tickers))
+    return [q for q in results if q]
+
+@cached(cache=ticker_news_cache)
 def get_news_for_ticker(ticker: str):
-    """Ticker-specific news."""
+    """Ticker-specific news (Cached for 5 mins)."""
     try:
         url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={ticker}"
         response = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'})

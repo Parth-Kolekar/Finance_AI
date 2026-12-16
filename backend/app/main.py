@@ -1,6 +1,7 @@
 # app/main.py
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -69,9 +70,13 @@ def get_market_news():
 def get_watchlist_data(request: WatchlistRequest):
     """Endpoint for the user's watchlist."""
     quotes = financial_data.get_batch_quotes(request.tickers)
-    for quote in quotes:
-        quote['news'] = financial_data.get_news_for_ticker(quote['ticker'])
-    
+    if quotes:
+        # Fetch news for all tickers in parallel
+        with ThreadPoolExecutor(max_workers=min(10, len(quotes))) as pool:
+            news_list = list(pool.map(financial_data.get_news_for_ticker, [q['ticker'] for q in quotes]))
+        for quote, news in zip(quotes, news_list):
+            quote['news'] = news
+
     # Process AI insights in one single batched LLM API call
     quotes = llm_services.add_batch_ai_insights(quotes)
     return quotes
