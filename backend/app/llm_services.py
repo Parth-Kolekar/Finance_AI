@@ -41,8 +41,10 @@ negative_words = load_word_list(os.path.join(base_dir, 'negative-words.txt'))
 
 # --- LLM Configuration: Sarvam (primary) + Gemini (fallback) ---
 SARVAM_API_KEY = os.getenv("SARVAM_API_KEY")
-SARVAM_MODEL = os.getenv("SARVAM_MODEL")
-SARVAM_URL =os.getenv("LLM_BASE_URL")
+SARVAM_MODEL = os.getenv("SARVAM_MODEL", "sarvam-105b")
+# LLM_BASE_URL is the API base (e.g. https://api.sarvam.ai/v2); the chat endpoint is /chat/completions
+SARVAM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.sarvam.ai/v2").rstrip("/")
+SARVAM_URL = f"{SARVAM_BASE_URL}/chat/completions"
 
 model = None  # Gemini model (fallback)
 GEMINI_API_KEY = os.getenv("GOOGLE_API_KEY")
@@ -77,12 +79,16 @@ def _call_sarvam(prompt: str) -> str:
             "model": SARVAM_MODEL,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.3,
+            # v2 has no default limit, so set it explicitly (Starter plan max is 4096)
+            "max_tokens": 2048,
+            # sarvam-105b reasons by default (slower, uses tokens); turn it off for these short tasks
+            "reasoning_effort": None,
         },
         timeout=30,
     )
     resp.raise_for_status()
     text = resp.json()["choices"][0]["message"]["content"] or ""
-    # sarvam-m may include reasoning inside <think>...</think>; remove it
+    # Remove any reasoning inside <think>...</think> if the model includes it
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if not text:
         raise ValueError("Empty response from Sarvam")
