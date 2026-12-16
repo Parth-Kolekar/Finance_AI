@@ -5,6 +5,7 @@ import { fetchWatchlist } from '../api';
 
 const WATCHLIST_STORAGE_KEY = 'financeai_watchlist';
 const WATCHLIST_CACHE_KEY = 'financeai_watchlist_cache';
+const WATCHLIST_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const defaultTickers = ['AAPL', 'TSLA', 'NVDA', 'MSFT', 'GOOGL', 'AMZN'];
 
 const getInitialTickers = () => {
@@ -24,8 +25,10 @@ const getCachedWatchlistData = (tickers) => {
     const storedData = sessionStorage.getItem(key);
     if (!storedData) return null;
 
-    const parsed = JSON.parse(storedData);
-    return Array.isArray(parsed) ? parsed : null;
+    // Cached data expires after 5 minutes so prices refresh
+    const { time, data } = JSON.parse(storedData);
+    if (!time || Date.now() - time > WATCHLIST_CACHE_TTL_MS) return null;
+    return Array.isArray(data) ? data : null;
   } catch (error) {
     console.error('Failed to read cached watchlist data', error);
     return null;
@@ -35,7 +38,7 @@ const getCachedWatchlistData = (tickers) => {
 const setCachedWatchlistData = (tickers, data) => {
   try {
     const key = `${WATCHLIST_CACHE_KEY}:${tickers.join(',')}`;
-    sessionStorage.setItem(key, JSON.stringify(data));
+    sessionStorage.setItem(key, JSON.stringify({ time: Date.now(), data }));
   } catch (error) {
     console.error('Failed to cache watchlist data', error);
   }
