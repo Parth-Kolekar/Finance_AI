@@ -12,6 +12,7 @@ from cachetools import cached, TTLCache
 market_cache = TTLCache(maxsize=100, ttl=300)
 news_cache = TTLCache(maxsize=100, ttl=300)
 crypto_cache = TTLCache(maxsize=100, ttl=300)
+name_cache = TTLCache(maxsize=1000, ttl=86400)  # company names rarely change (1 day)
 ticker_news_cache = TTLCache(maxsize=500, ttl=300)  # per-ticker news (watchlist + AI chat)
 
 @cached(cache=crypto_cache)
@@ -93,6 +94,18 @@ def get_index_quotes():
             pass
     return data
 
+def _get_company_name(t, ticker: str) -> str:
+    """Company name is optional: Yahoo's info endpoint often fails on cloud servers
+    (401 Invalid Crumb), so a failure must not drop the whole quote. Names are cached for a day."""
+    if ticker in name_cache:
+        return name_cache[ticker]
+    try:
+        name = t.info.get('shortName') or ticker
+        name_cache[ticker] = name  # only cache real lookups, not failures
+        return name
+    except Exception:
+        return ticker
+
 def get_batch_quotes(tickers: list[str]):
     """Fetches real-time quotes (Not cached so watchlists are accurate)."""
     def fetch_one(ticker):
@@ -104,7 +117,7 @@ def get_batch_quotes(tickers: list[str]):
             if hist.empty: return None
             current = float(hist['Close'].iloc[-1])
             prev = float(hist['Close'].iloc[-2]) if len(hist) > 1 else current
-            company_name = t.info.get('shortName', ticker) if hasattr(t, 'info') else ticker
+            company_name = _get_company_name(t, ticker)
             return {
                 "ticker": ticker, "name": company_name, "price": current,
                 "change": current - prev, "change_percent": ((current - prev)/prev)*100 if prev else 0
